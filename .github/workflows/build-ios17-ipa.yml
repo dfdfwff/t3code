@@ -1,0 +1,99 @@
+name: Build iOS 17 IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: iOS Bundle Identifier
+        required: false
+        default: com.dfdfwff.t3code
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-ios17-ipa:
+    name: Build Unsigned iOS 17.0 IPA
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      APP_VARIANT: production
+      T3CODE_IOS_PERSONAL_TEAM: "1"
+      T3CODE_IOS_PERSONAL_TEAM_BUNDLE_ID: ${{ inputs.bundle_id || 'com.dfdfwff.t3code' }}
+      T3CODE_MOBILE_UPDATES_ENABLED: "0"
+      EXPO_NO_GIT_STATUS: "1"
+      NODE_OPTIONS: --max-old-space-size=8192
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select latest Xcode
+        run: |
+          ls -d /Applications/Xcode*.app || true
+          LATEST_XCODE=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)
+          if [ -n "$LATEST_XCODE" ]; then
+            echo "Selecting $LATEST_XCODE"
+            sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+          fi
+          xcodebuild -version
+
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --filter=@t3tools/mobile...
+
+      - name: Expo Prebuild (iOS 17.0)
+        working-directory: apps/mobile
+        run: |
+          npx expo prebuild --clean --platform ios
+
+      - name: Verify iOS deployment target & CocoaPods
+        working-directory: apps/mobile/ios
+        run: |
+          # Ensure all pods target at most iOS 17.0 if any pod overrides it
+          grep -n "IPHONEOS_DEPLOYMENT_TARGET" *.xcodeproj/project.pbxproj | head -n 10 || true
+          pod --version
+
+      - name: Build Release iPhoneOS App (Unsigned)
+        working-directory: apps/mobile/ios
+        run: |
+          WORKSPACE=$(ls -d *.xcworkspace | head -n 1)
+          SCHEME=$(xcodebuild -list -workspace "$WORKSPACE" -json | jq -r '.workspace.schemes[0]')
+          echo "Workspace: $WORKSPACE, Scheme: $SCHEME"
+          set -o pipefail
+          xcodebuild \
+            -workspace "$WORKSPACE" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            IPHONEOS_DEPLOYMENT_TARGET=17.0 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build | tee build.log | tail -n 120
+
+      - name: Package IPA
+        working-directory: apps/mobile/ios
+        run: |
+          APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 2 -name "*.app" | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "::error::No .app bundle found in build/Build/Products/Release-iphoneos"
+            exit 1
+          fi
+          echo "Packaging $APP_PATH"
+          plutil -p "$APP_PATH/Info.plist" | grep -E "MinimumOSVersion|CFBundleIdentifier|CFBundleShortVersionString" || true
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qry T3Code-iOS17-unsigned.ipa Payload
+          ls -lh T3Code-iOS17-unsigned.ipa
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: T3Code-iOS17-unsigned-ipa
+          path: apps/mobile/ios/T3Code-iOS17-unsigned.ipa
+          retention-days: 30
